@@ -2,6 +2,15 @@
 
 #include <iostream>
 #include <vector>
+#include <cstdio>
+
+static void logInit(const char* msg) {
+	if (FILE* f = std::fopen("trace.log", "a")) {
+		std::fprintf(f, "%s\n", msg);
+		std::fclose(f);
+	}
+}
+
 
 #include <vulkan/vulkan.h>
 
@@ -91,7 +100,7 @@ bool initializeImGUI() {
 	const VkDescriptorPoolCreateInfo descriptor_pool = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 		.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-		.maxSets = uint32_t(vk_swapchain_images.size()),
+		.maxSets = 100, //uint32_t(vk_swapchain_images.size()),
 		.poolSizeCount = sizeof(descriptor_pool_sizes) / sizeof(descriptor_pool_sizes[0]),
 		.pPoolSizes = descriptor_pool_sizes,
 	};
@@ -227,6 +236,15 @@ void drawImGUI() {
 
 	vkBeginCommandBuffer(vk_imgui_command_buffer, &command_buffer_begin);
 
+	ImDrawData* draw_data = ImGui::GetDrawData();
+	if (draw_data != nullptr && draw_data->Textures != nullptr) {
+		for (ImTextureData* tex : *draw_data->Textures) {
+			if (tex->Status != ImTextureStatus_OK) {
+				ImGui_ImplVulkan_UpdateTexture(tex);
+			}
+		}
+	}
+
 	const VkRenderPassBeginInfo render_pass_begin = {
 		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
 		.renderPass = vk_imgui_render_pass,
@@ -244,6 +262,10 @@ void drawImGUI() {
 }
 
 bool rebuildSwapchain(uint32_t width, uint32_t height) {
+	if (width == 0 || height == 0) {
+		return true;
+	}
+
 	vkQueueWaitIdle(context.graphics_queue);
 
 	vkb::SwapchainBuilder sb(context.physical_device, context.device, vk_surface,
@@ -313,7 +335,7 @@ bool rebuildSwapchain(uint32_t width, uint32_t height) {
 		.viewType = VK_IMAGE_VIEW_TYPE_2D,
 		.format = vk_depth_buffer_format,
 		.subresourceRange = {
-			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
 			.baseMipLevel = 0,
 			.levelCount = 1,
 			.baseArrayLayer = 0,
@@ -387,16 +409,18 @@ bool rebuildSwapchain(uint32_t width, uint32_t height) {
 Context context;
 
 bool initialize(GLFWwindow* const window) {
+	logInit("1.1 InstanceBuilder");
 	vkb::InstanceBuilder ib;
 
 	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
-				 .request_validation_layers()
-				 .build();
-
+				.build();
+				//.request_validation_layers() (вернуть перед build())
+				
 	auto vkb_instance = ibr.value();
 	vk_instance = vkb_instance.instance;
 	vk_api_version = vkb_instance.api_version;
 
+	logInit("1.2 glfwCreateWindowSurface");
 	if (glfwCreateWindowSurface(vk_instance, window, nullptr, &vk_surface) != VK_SUCCESS) {
 		const char *message = nullptr;
 		glfwGetError(&message);
@@ -404,12 +428,15 @@ bool initialize(GLFWwindow* const window) {
 		return false;
 	}
 
+	logInit("1.3 PhysicalDeviceSelector");
 	vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
 
-	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
-						 .require_present()
-						 .select();
+	logInit("1.3.1 pds.select()");
+	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::integrated)
+						.require_present()
+						.select();
 	if (!pds_result) {
+		logInit(pds_result.error().message().c_str());
 		std::cerr << pds_result.error().message() << '\n';
 		return false;
 	}
@@ -422,6 +449,7 @@ bool initialize(GLFWwindow* const window) {
 		return false;
 	}
 
+	logInit("1.3.2 db.build()");
 	vkb::DeviceBuilder db(vkb_physical_device);
 
 	auto db_result = db.build();
@@ -461,9 +489,14 @@ bool initialize(GLFWwindow* const window) {
 		return false;
 	}
 
+	logInit("1.4 SwapchainBuilder");
+	int fb_width = 0, fb_height = 0;
+	glfwGetFramebufferSize(window, &fb_width, &fb_height);
+
 	vkb::SwapchainBuilder sb(vkb_device);
 
-	auto sb_result = sb.use_default_format_selection()
+	auto sb_result = sb.set_desired_extent(uint32_t(fb_width), uint32_t(fb_height))
+					   .use_default_format_selection()
 					   .set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR)
 					   .use_default_image_usage_flags()
 					   .build();
@@ -514,7 +547,7 @@ bool initialize(GLFWwindow* const window) {
 		.viewType = VK_IMAGE_VIEW_TYPE_2D,
 		.format = vk_depth_buffer_format,
 		.subresourceRange = {
-			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
 			.baseMipLevel = 0,
 			.levelCount = 1,
 			.baseArrayLayer = 0,
@@ -659,11 +692,13 @@ bool initialize(GLFWwindow* const window) {
 		return false;
 	}
 
+	logInit("1.5 initializeImGUI");
 	if (!initializeImGUI()) {
 		std::cerr << "Failed to initialize ImGUI Vulkan rendering backend\n";
 		return false;
 	}
 
+	logInit("1.6 initialize done");
 	return true;
 }
 

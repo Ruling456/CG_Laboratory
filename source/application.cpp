@@ -17,8 +17,37 @@ void update([[maybe_unused]] double time) {
 	ImGui::ShowDemoWindow();
 }
 
+// void render(const graphics::internal::FrameData& fd) {
+// 	(void)fd;
+// }
 void render(const graphics::internal::FrameData& fd) {
-	(void)fd;
-}
+	auto& context = graphics::internal::context;
 
+	vkResetCommandBuffer(fd.command_buffer, 0);
+
+	const VkCommandBufferBeginInfo begin_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+	vkBeginCommandBuffer(fd.command_buffer, &begin_info);
+
+	const VkClearValue clear_values[] = {
+		{ .color = { { 0.1f, 0.1f, 0.15f, 1.0f } } },
+		{ .depthStencil = { 1.0f, 0 } },
+	};
+
+	const VkRenderPassBeginInfo render_pass_info = {
+		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+		.renderPass = context.render_pass,
+		.framebuffer = fd.framebuffer,
+		.renderArea = { .offset = { 0, 0 }, .extent = context.swapchain_extent },
+		.clearValueCount = 2,
+		.pClearValues = clear_values,
+	};
+
+	vkCmdBeginRenderPass(fd.command_buffer, &render_pass_info, VK_SUBPASS_CONTENTS_INLINE);
+	vkCmdEndRenderPass(fd.command_buffer);
+
+	vkEndCommandBuffer(fd.command_buffer);
+}
 } // namespace application

@@ -2,11 +2,22 @@
 #include <climits>
 
 #include <iostream>
+#include <cstdio>
+
+static void logStep(const char* msg) {
+	if (FILE* f = std::fopen("trace.log", "a")) {
+		std::fprintf(f, "%s\n", msg);
+		std::fclose(f);
+	}
+}
+
+#include <cstdlib>
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
 #include <imgui.h>
+#include <backends/imgui_impl_vulkan.h>
 #include <backends/imgui_impl_glfw.h>
 
 #include "graphics_internal.hpp"
@@ -24,6 +35,9 @@ GLFWwindow* glfw_window;
 } // namespace
 
 int main() {
+	_putenv("VK_LOADER_DRIVERS_DISABLE=*dzn*");
+	_putenv("VK_LOADER_LAYERS_DISABLE=~implicit~");
+
 	int status = EXIT_SUCCESS;
 
 	if (!glfwInit()) {
@@ -60,33 +74,45 @@ int main() {
 		goto err_imgui_glfw_init;
 	}
 
+
+	if (FILE* f = std::fopen("trace.log", "w")) std::fclose(f);
+	
+	logStep("[1] Before graphics::internal::initialize");
 	if (!graphics::internal::initialize(glfw_window)) {
-		std::cerr << "Failed to initialize graphics\n";
+		logStep("[ERR] graphics::internal::initialize returned false");
 		status = EXIT_FAILURE;
 		goto err_graphics_init;
 	}
 
+	logStep("[2] Before application::initialize");
 	if (!application::initialize()) {
-		std::cerr << "Failed to initialize application\n";
+		logStep("[ERR] application::initialize returned false");
 		status = EXIT_FAILURE;
 		goto err_application_init;
 	}
 
+	logStep("[3] Entering main loop");
 	while (!glfwWindowShouldClose(glfw_window)) {
 		const double time = glfwGetTime();
 
+		logStep("[4] Frame: NewFrame + Render");
 		glfwPollEvents();
+		ImGui_ImplVulkan_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 
 		ImGui::NewFrame();
 		application::update(time);
 		ImGui::Render();
 
+		logStep("[5] Frame: prepare");
 		graphics::internal::FrameData fd = graphics::internal::prepare();
+		logStep("[6] Frame: application::render");
 		application::render(fd);
+		logStep("[7] Frame: submitAndPresent");
 		graphics::internal::submitAndPresent();
+		logStep("[8] Frame: done");
 	}
-
+	logStep("[9] Clean exit");
 	application::shutdown();
 err_application_init:
 	graphics::internal::shutdown();
