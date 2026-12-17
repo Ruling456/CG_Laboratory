@@ -103,6 +103,7 @@ if(GLSLC_FOUND)
 	# To compile shader file, use compile_shader function with a file name
 	# of a shader inside shaders directory. See example below:
 
+	compile_shader(shadow.vert)
 	compile_shader(icosahedron.vert)
 	compile_shader(icosahedron.frag)
 

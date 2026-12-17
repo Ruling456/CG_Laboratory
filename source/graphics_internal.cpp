@@ -412,10 +412,11 @@ bool initialize(GLFWwindow* const window) {
 	logInit("1.1 InstanceBuilder");
 	vkb::InstanceBuilder ib;
 
-	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
+	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 3, 0))
 				.build();
 				//.request_validation_layers() (вернуть перед build())
 				
+	if (!ibr) { std::cerr << "Vulkan 1.3 instance creation failed: " << ibr.error().message() << '\n'; return false; }
 	auto vkb_instance = ibr.value();
 	vk_instance = vkb_instance.instance;
 	vk_api_version = vkb_instance.api_version;
@@ -431,9 +432,13 @@ bool initialize(GLFWwindow* const window) {
 	logInit("1.3 PhysicalDeviceSelector");
 	vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
 
+	VkPhysicalDeviceVulkan13Features features13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+	features13.dynamicRendering = VK_TRUE;
 	logInit("1.3.1 pds.select()");
 	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::integrated)
 						.require_present()
+						.set_minimum_version(1, 3)
+						.set_required_features_13(features13)
 						.select();
 	if (!pds_result) {
 		logInit(pds_result.error().message().c_str());
