@@ -1,11 +1,15 @@
 #include "application.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <vector>
 
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
 #include <imgui.h>
 
 namespace application {
@@ -18,6 +22,15 @@ struct Mat4 {
 	float value[16]{};
 };
 
+struct Vec4 {
+	float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
+};
+
+struct Vertex {
+	float position[3];
+	float normal[3];
+};
+
 struct Buffer {
 	VkBuffer buffer = VK_NULL_HANDLE;
 	VmaAllocation allocation = VK_NULL_HANDLE;
@@ -25,7 +38,24 @@ struct Buffer {
 
 struct UniformBufferObject {
 	Mat4 mvp;
+	Mat4 model;
+	Vec4 lightDirection;
+	Vec4 lightColorIntensity;
+	Vec4 ambientMaterial;
+	Vec4 diffuseMaterial;
+	Vec4 specularShininess;
+	Vec4 cameraPosition;
 };
+
+struct Settings {
+	float cameraX = 0.0f, cameraY = 0.0f, cameraZ = 4.0f;
+	float yaw = 0.0f, pitch = 0.0f, fov = 60.0f;
+	float lightX = -0.5f, lightY = -1.0f, lightZ = -0.5f;
+	float lightR = 1.0f, lightG = 0.95f, lightB = 0.85f, lightIntensity = 1.0f;
+	float ambientR = 0.06f, ambientG = 0.07f, ambientB = 0.10f;
+	float diffuseR = 0.35f, diffuseG = 0.55f, diffuseB = 0.95f;
+	float specularR = 1.0f, specularG = 1.0f, specularB = 1.0f, shininess = 32.0f;
+} settings;
 
 VkDescriptorSetLayout descriptor_set_layout = VK_NULL_HANDLE;
 VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
@@ -37,6 +67,73 @@ Buffer vertex_buffer;
 Buffer index_buffer;
 Buffer uniform_buffer;
 uint32_t index_count = 0;
+bool mouse_look_active = false;
+bool have_previous_mouse_position = false;
+double previous_mouse_x = 0.0;
+double previous_mouse_y = 0.0;
+double previous_update_time = 0.0;
+
+void processCameraInput(GLFWwindow* window, double time) {
+	ImGuiIO& io = ImGui::GetIO();
+	const bool wants_mouse_look =
+		glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS && !io.WantCaptureMouse;
+	if (wants_mouse_look != mouse_look_active) {
+		mouse_look_active = wants_mouse_look;
+		have_previous_mouse_position = false;
+		glfwSetInputMode(window, GLFW_CURSOR,
+		                 mouse_look_active ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+		if (mouse_look_active) {
+			io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+		} else {
+			io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+		}
+	}
+
+	const double delta_time = std::clamp(time - previous_update_time, 0.0, 0.1);
+	previous_update_time = time;
+
+	if (mouse_look_active) {
+		double mouse_x = 0.0;
+		double mouse_y = 0.0;
+		glfwGetCursorPos(window, &mouse_x, &mouse_y);
+		if (have_previous_mouse_position) {
+			constexpr float mouse_sensitivity = 0.12f;
+			settings.yaw = std::remainder(settings.yaw -
+				static_cast<float>(mouse_x - previous_mouse_x) * mouse_sensitivity, 360.0f);
+			settings.pitch = std::clamp(settings.pitch -
+				static_cast<float>(mouse_y - previous_mouse_y) * mouse_sensitivity, -89.0f, 89.0f);
+		}
+		previous_mouse_x = mouse_x;
+		previous_mouse_y = mouse_y;
+		have_previous_mouse_position = true;
+	}
+
+	if (io.WantCaptureKeyboard || io.WantCaptureMouse) {
+		return;
+	}
+
+	const float yaw = settings.yaw * pi / 180.0f;
+	float forward = 0.0f;
+	float right = 0.0f;
+	float vertical = 0.0f;
+	forward += glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS ? 1.0f : 0.0f;
+	forward -= glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS ? 1.0f : 0.0f;
+	right += glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS ? 1.0f : 0.0f;
+	right -= glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS ? 1.0f : 0.0f;
+	vertical += glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS ? 1.0f : 0.0f;
+	vertical -= glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ? 1.0f : 0.0f;
+
+	const float movement_length = std::sqrt(forward * forward + right * right + vertical * vertical);
+	if (movement_length == 0.0f) {
+		return;
+	}
+
+	constexpr float movement_speed = 3.0f;
+	const float movement = movement_speed * static_cast<float>(delta_time) / movement_length;
+	settings.cameraX += (-std::sin(yaw) * forward + std::cos(yaw) * right) * movement;
+	settings.cameraZ += (-std::cos(yaw) * forward - std::sin(yaw) * right) * movement;
+	settings.cameraY += vertical * movement;
+}
 
 Mat4 identity() {
 	Mat4 result{};
@@ -167,11 +264,22 @@ void updateUniformBuffer(double time) {
 	const auto& context = graphics::internal::context;
 	const float aspect = static_cast<float>(context.swapchain_extent.width) /
 	                    static_cast<float>(context.swapchain_extent.height);
-	const Mat4 model = multiply(rotationY(static_cast<float>(time) * 0.7f),
-	                            rotationX(static_cast<float>(time) * 0.35f));
-	const Mat4 view = translation(0.0f, 0.0f, -4.0f);
-	const Mat4 projection = perspective(pi / 3.0f, aspect, 0.1f, 100.0f);
-	const UniformBufferObject uniform_data{ multiply(projection, multiply(view, model)) };
+	const Mat4 model = multiply(rotationY(static_cast<float>(time) * 0.35f),
+	                            rotationX(static_cast<float>(time) * 0.18f));
+	const float yaw = settings.yaw * pi / 180.0f;
+	const float pitch = settings.pitch * pi / 180.0f;
+	const Mat4 view = multiply(rotationX(-pitch), multiply(rotationY(-yaw),
+	                              translation(-settings.cameraX, -settings.cameraY, -settings.cameraZ)));
+	const Mat4 projection = perspective(settings.fov * pi / 180.0f, aspect, 0.1f, 100.0f);
+	UniformBufferObject uniform_data{};
+	uniform_data.mvp = multiply(projection, multiply(view, model));
+	uniform_data.model = model;
+	uniform_data.lightDirection = {settings.lightX, settings.lightY, settings.lightZ, 0.0f};
+	uniform_data.lightColorIntensity = {settings.lightR, settings.lightG, settings.lightB, settings.lightIntensity};
+	uniform_data.ambientMaterial = {settings.ambientR, settings.ambientG, settings.ambientB, 0.0f};
+	uniform_data.diffuseMaterial = {settings.diffuseR, settings.diffuseG, settings.diffuseB, 0.0f};
+	uniform_data.specularShininess = {settings.specularR, settings.specularG, settings.specularB, settings.shininess};
+	uniform_data.cameraPosition = {settings.cameraX, settings.cameraY, settings.cameraZ, 1.0f};
 
 	void* mapped_data = nullptr;
 	if (vmaMapMemory(context.allocator, uniform_buffer.allocation, &mapped_data) == VK_SUCCESS) {
@@ -186,11 +294,19 @@ bool initialize() {
 	const auto& context = graphics::internal::context;
 
 	constexpr float phi = 1.61803398875f;
-	const std::array<float, 36> vertices = {
+	const std::array<float, 36> positions = {
 		-1.0f, phi, 0.0f,  1.0f, phi, 0.0f,  -1.0f, -phi, 0.0f,  1.0f, -phi, 0.0f,
 		0.0f, -1.0f, phi,  0.0f, 1.0f, phi,  0.0f, -1.0f, -phi,  0.0f, 1.0f, -phi,
 		phi, 0.0f, -1.0f,  phi, 0.0f, 1.0f,  -phi, 0.0f, -1.0f,  -phi, 0.0f, 1.0f,
 	};
+	std::array<Vertex, 12> vertices{};
+	for (size_t vertex_index = 0; vertex_index < vertices.size(); ++vertex_index) {
+		const float x = positions[vertex_index * 3];
+		const float y = positions[vertex_index * 3 + 1];
+		const float z = positions[vertex_index * 3 + 2];
+		const float length = std::sqrt(x * x + y * y + z * z);
+		vertices[vertex_index] = { { x, y, z }, { x / length, y / length, z / length } };
+	}
 	constexpr std::array<uint16_t, 60> indices = {
 		0, 11, 5,  0, 5, 1,  0, 1, 7,  0, 7, 10,  0, 10, 11,
 		1, 5, 9,  5, 11, 4,  11, 10, 2,  10, 7, 6,  7, 1, 8,
@@ -209,7 +325,7 @@ bool initialize() {
 		.binding = 0,
 		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 		.descriptorCount = 1,
-		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 	};
 	const VkDescriptorSetLayoutCreateInfo descriptor_layout_info = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -291,21 +407,21 @@ bool initialize() {
 	};
 	const VkVertexInputBindingDescription vertex_binding = {
 		.binding = 0,
-		.stride = sizeof(float) * 3,
+		.stride = sizeof(Vertex),
 		.inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
 	};
-	const VkVertexInputAttributeDescription vertex_attribute = {
-		.location = 0,
-		.binding = 0,
-		.format = VK_FORMAT_R32G32B32_SFLOAT,
-		.offset = 0,
+	const VkVertexInputAttributeDescription vertex_attributes[] = {
+		{ .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,
+		  .offset = offsetof(Vertex, position) },
+		{ .location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,
+		  .offset = offsetof(Vertex, normal) },
 	};
 	const VkPipelineVertexInputStateCreateInfo vertex_input = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
 		.vertexBindingDescriptionCount = 1,
 		.pVertexBindingDescriptions = &vertex_binding,
-		.vertexAttributeDescriptionCount = 1,
-		.pVertexAttributeDescriptions = &vertex_attribute,
+		.vertexAttributeDescriptionCount = 2,
+		.pVertexAttributeDescriptions = vertex_attributes,
 	};
 	const VkPipelineInputAssemblyStateCreateInfo input_assembly = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -384,11 +500,30 @@ void shutdown() {
 	destroyBuffer(vertex_buffer);
 }
 
-void update(double time) {
-	updateUniformBuffer(time);
-	ImGui::Begin("3D Graphics");
-	ImGui::Text("Vertices: 12    Triangles: 20");
+void update(double time, GLFWwindow* window) {
+	processCameraInput(window, time);
+	ImGui::Begin("Camera and lighting");
+	ImGui::Text("Regular icosahedron | 12 vertices, 20 triangles");
+	ImGui::Text("Move: WASD / Space / Left Shift | Look: hold right mouse button");
+	if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::DragFloat3("Position", &settings.cameraX, 0.03f);
+		ImGui::SliderFloat("Yaw", &settings.yaw, -180.0f, 180.0f, "%.1f deg");
+		ImGui::SliderFloat("Pitch", &settings.pitch, -89.0f, 89.0f, "%.1f deg");
+		ImGui::SliderFloat("Field of view", &settings.fov, 20.0f, 120.0f, "%.1f deg");
+	}
+	if (ImGui::CollapsingHeader("Directional light", ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::DragFloat3("Direction", &settings.lightX, 0.02f);
+		ImGui::ColorEdit3("Light color", &settings.lightR);
+		ImGui::SliderFloat("Intensity", &settings.lightIntensity, 0.0f, 4.0f);
+	}
+	if (ImGui::CollapsingHeader("Blinn-Phong material", ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::ColorEdit3("Ambient", &settings.ambientR);
+		ImGui::ColorEdit3("Diffuse / albedo", &settings.diffuseR);
+		ImGui::ColorEdit3("Specular", &settings.specularR);
+		ImGui::SliderFloat("Shininess", &settings.shininess, 1.0f, 128.0f);
+	}
 	ImGui::End();
+	updateUniformBuffer(time);
 }
 
 void render(const graphics::internal::FrameData& fd) {

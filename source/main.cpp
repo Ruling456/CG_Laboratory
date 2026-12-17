@@ -101,7 +101,7 @@ int main() {
 		ImGui_ImplGlfw_NewFrame();
 
 		ImGui::NewFrame();
-		application::update(time);
+			application::update(time, glfw_window);
 		ImGui::Render();
 
 		logStep("[5] Frame: prepare");
