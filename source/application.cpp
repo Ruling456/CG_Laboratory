@@ -5,8 +5,12 @@
 #include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <vector>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include "../stb_image.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -29,6 +33,7 @@ struct Vec4 {
 struct Vertex {
 	float position[3];
 	float normal[3];
+	float uv[2];
 };
 
 struct Buffer {
@@ -66,12 +71,17 @@ VkPipeline pipeline = VK_NULL_HANDLE;
 Buffer vertex_buffer;
 Buffer index_buffer;
 Buffer uniform_buffer;
+VkImage texture_image = VK_NULL_HANDLE;
+VmaAllocation texture_allocation = VK_NULL_HANDLE;
+VkImageView texture_view = VK_NULL_HANDLE;
+VkSampler texture_sampler = VK_NULL_HANDLE;
 uint32_t index_count = 0;
 bool mouse_look_active = false;
 bool have_previous_mouse_position = false;
 double previous_mouse_x = 0.0;
 double previous_mouse_y = 0.0;
 double previous_update_time = 0.0;
+double current_frame_time = 0.0;
 
 void processCameraInput(GLFWwindow* window, double time) {
 	ImGuiIO& io = ImGui::GetIO();
@@ -248,6 +258,7 @@ bool createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* data,
 			return false;
 		}
 		std::memcpy(mapped_data, data, static_cast<size_t>(size));
+		vmaFlushAllocation(graphics::internal::context.allocator, result.allocation, 0, size);
 		vmaUnmapMemory(graphics::internal::context.allocator, result.allocation);
 	}
 	return true;
@@ -258,6 +269,65 @@ void destroyBuffer(Buffer& buffer) {
 		vmaDestroyBuffer(graphics::internal::context.allocator, buffer.buffer, buffer.allocation);
 		buffer = {};
 	}
+}
+
+bool immediateSubmit(const std::function<void(VkCommandBuffer)>& record) {
+    const auto& c = graphics::internal::context;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pi{.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags=VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex=c.graphics_queue_index};
+    if (vkCreateCommandPool(c.device, &pi, nullptr, &pool) != VK_SUCCESS) return false;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo ai{.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool=pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1};
+    bool ok = vkAllocateCommandBuffers(c.device, &ai, &cmd) == VK_SUCCESS;
+    VkCommandBufferBeginInfo bi{.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (ok) ok = vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS;
+    if (ok) { record(cmd); ok = vkEndCommandBuffer(cmd) == VK_SUCCESS; }
+    VkSubmitInfo si{.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&cmd};
+    if (ok) ok = vkQueueSubmit(c.graphics_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS;
+    if (ok) ok = vkQueueWaitIdle(c.graphics_queue) == VK_SUCCESS;
+    vkDestroyCommandPool(c.device, pool, nullptr);
+    return ok;
+}
+
+bool uploadBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* data, Buffer& result) {
+    const auto& c = graphics::internal::context;
+    Buffer staging;
+    if (!createBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, data, staging)) return false;
+    VkBufferCreateInfo bi{.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size=size, .usage=usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode=VK_SHARING_MODE_EXCLUSIVE};
+    VmaAllocationCreateInfo ai{}; ai.usage=VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE; ai.requiredFlags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    bool ok = vmaCreateBuffer(c.allocator, &bi, &ai, &result.buffer, &result.allocation, nullptr) == VK_SUCCESS;
+    if (ok) ok = immediateSubmit([&](VkCommandBuffer cmd) { VkBufferCopy copy{.size=size}; vkCmdCopyBuffer(cmd, staging.buffer, result.buffer, 1, &copy); });
+    destroyBuffer(staging);
+    return ok;
+}
+
+bool createTexture() {
+    const auto& c = graphics::internal::context;
+    int w=0,h=0,channels=0;
+    stbi_uc* pixels=stbi_load("textures/albedo.png", &w, &h, &channels, STBI_rgb_alpha);
+    if (!pixels) { std::cerr << "Failed to load textures/albedo.png: " << stbi_failure_reason() << "\n"; return false; }
+    VkDeviceSize size=static_cast<VkDeviceSize>(w)*h*4;
+    Buffer staging;
+    bool ok=createBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, pixels, staging);
+    stbi_image_free(pixels);
+    if (!ok) return false;
+    VkImageCreateInfo ii{.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType=VK_IMAGE_TYPE_2D, .format=VK_FORMAT_R8G8B8A8_SRGB, .extent={static_cast<uint32_t>(w),static_cast<uint32_t>(h),1}, .mipLevels=1, .arrayLayers=1, .samples=VK_SAMPLE_COUNT_1_BIT, .tiling=VK_IMAGE_TILING_OPTIMAL, .usage=VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT, .sharingMode=VK_SHARING_MODE_EXCLUSIVE, .initialLayout=VK_IMAGE_LAYOUT_UNDEFINED};
+    VmaAllocationCreateInfo ai{}; ai.usage=VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE; ai.requiredFlags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    ok=vmaCreateImage(c.allocator, &ii, &ai, &texture_image, &texture_allocation, nullptr)==VK_SUCCESS;
+    if (ok) ok=immediateSubmit([&](VkCommandBuffer cmd) {
+        VkImageMemoryBarrier b{.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask=0, .dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout=VK_IMAGE_LAYOUT_UNDEFINED, .newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .image=texture_image, .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&b);
+        VkBufferImageCopy copy{.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={static_cast<uint32_t>(w),static_cast<uint32_t>(h),1}};
+        vkCmdCopyBufferToImage(cmd,staging.buffer,texture_image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
+        b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT; b.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,nullptr,0,nullptr,1,&b);
+    });
+    destroyBuffer(staging);
+    if (!ok) return false;
+    VkImageViewCreateInfo vi{.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=texture_image,.viewType=VK_IMAGE_VIEW_TYPE_2D,.format=VK_FORMAT_R8G8B8A8_SRGB,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+    if(vkCreateImageView(c.device,&vi,nullptr,&texture_view)!=VK_SUCCESS) return false;
+    VkSamplerCreateInfo si{.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,.magFilter=VK_FILTER_LINEAR,.minFilter=VK_FILTER_LINEAR,.mipmapMode=VK_SAMPLER_MIPMAP_MODE_LINEAR,.addressModeU=VK_SAMPLER_ADDRESS_MODE_REPEAT,.addressModeV=VK_SAMPLER_ADDRESS_MODE_REPEAT,.addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT,.maxLod=0};
+    return vkCreateSampler(c.device,&si,nullptr,&texture_sampler)==VK_SUCCESS;
 }
 
 void updateUniformBuffer(double time) {
@@ -284,6 +354,7 @@ void updateUniformBuffer(double time) {
 	void* mapped_data = nullptr;
 	if (vmaMapMemory(context.allocator, uniform_buffer.allocation, &mapped_data) == VK_SUCCESS) {
 		std::memcpy(mapped_data, &uniform_data, sizeof(uniform_data));
+		vmaFlushAllocation(context.allocator, uniform_buffer.allocation, 0, sizeof(uniform_data));
 		vmaUnmapMemory(context.allocator, uniform_buffer.allocation);
 	}
 }
@@ -299,13 +370,13 @@ bool initialize() {
 		0.0f, -1.0f, phi,  0.0f, 1.0f, phi,  0.0f, -1.0f, -phi,  0.0f, 1.0f, -phi,
 		phi, 0.0f, -1.0f,  phi, 0.0f, 1.0f,  -phi, 0.0f, -1.0f,  -phi, 0.0f, 1.0f,
 	};
-	std::array<Vertex, 12> vertices{};
-	for (size_t vertex_index = 0; vertex_index < vertices.size(); ++vertex_index) {
+	std::array<Vertex, 12> base_vertices{};
+	for (size_t vertex_index = 0; vertex_index < base_vertices.size(); ++vertex_index) {
 		const float x = positions[vertex_index * 3];
 		const float y = positions[vertex_index * 3 + 1];
 		const float z = positions[vertex_index * 3 + 2];
 		const float length = std::sqrt(x * x + y * y + z * z);
-		vertices[vertex_index] = { { x, y, z }, { x / length, y / length, z / length } };
+		base_vertices[vertex_index] = { { x, y, z }, { x / length, y / length, z / length }, {} };
 	}
 	constexpr std::array<uint16_t, 60> indices = {
 		0, 11, 5,  0, 5, 1,  0, 1, 7,  0, 7, 10,  0, 10, 11,
@@ -313,24 +384,33 @@ bool initialize() {
 		3, 9, 4,  3, 4, 2,  3, 2, 6,  3, 6, 8,  3, 8, 9,
 		4, 9, 5,  2, 4, 11,  6, 2, 10,  8, 6, 7,  9, 8, 1,
 	};
-	index_count = static_cast<uint32_t>(indices.size());
+	std::array<Vertex, 60> vertices{};
+    std::array<uint16_t, 60> mapped_indices{};
+    for (size_t i=0; i<indices.size(); ++i) {
+        vertices[i]=base_vertices[indices[i]];
+        const float uv[3][2]={{0.5f,0.0f},{0.0f,1.0f},{1.0f,1.0f}};
+        vertices[i].uv[0]=uv[i%3][0]; vertices[i].uv[1]=uv[i%3][1];
+        mapped_indices[i]=static_cast<uint16_t>(i);
+    }
+    index_count = static_cast<uint32_t>(mapped_indices.size());
 
-	if (!createBuffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices.data(), vertex_buffer) ||
-	    !createBuffer(sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices.data(), index_buffer) ||
-	    !createBuffer(sizeof(UniformBufferObject), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, nullptr, uniform_buffer)) {
+	if (!uploadBuffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices.data(), vertex_buffer) ||
+	    !uploadBuffer(sizeof(mapped_indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mapped_indices.data(), index_buffer) ||
+	    !createBuffer(sizeof(UniformBufferObject), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, nullptr, uniform_buffer) || !createTexture()) {
 		return false;
 	}
 
 	const VkDescriptorSetLayoutBinding uniform_binding = {
 		.binding = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 		.descriptorCount = 1,
 		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 	};
-	const VkDescriptorSetLayoutCreateInfo descriptor_layout_info = {
+	const VkDescriptorSetLayoutBinding bindings[] = {uniform_binding, {.binding=1, .descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT}};
+    const VkDescriptorSetLayoutCreateInfo descriptor_layout_info = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 1,
-		.pBindings = &uniform_binding,
+		.bindingCount = 2,
+		.pBindings = bindings,
 	};
 	if (vkCreateDescriptorSetLayout(context.device, &descriptor_layout_info, nullptr,
 		                            &descriptor_set_layout) != VK_SUCCESS) {
@@ -338,14 +418,15 @@ bool initialize() {
 	}
 
 	const VkDescriptorPoolSize pool_size = {
-		.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 		.descriptorCount = 1,
 	};
-	const VkDescriptorPoolCreateInfo pool_info = {
+	const VkDescriptorPoolSize pool_sizes[] = {pool_size, {.type=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.descriptorCount=1}};
+    const VkDescriptorPoolCreateInfo pool_info = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 		.maxSets = 1,
-		.poolSizeCount = 1,
-		.pPoolSizes = &pool_size,
+		.poolSizeCount = 2,
+		.pPoolSizes = pool_sizes,
 	};
 	if (vkCreateDescriptorPool(context.device, &pool_info, nullptr, &descriptor_pool) != VK_SUCCESS) {
 		return false;
@@ -371,10 +452,13 @@ bool initialize() {
 		.dstSet = descriptor_set,
 		.dstBinding = 0,
 		.descriptorCount = 1,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 		.pBufferInfo = &uniform_info,
 	};
-	vkUpdateDescriptorSets(context.device, 1, &descriptor_write, 0, nullptr);
+	VkDescriptorImageInfo image_info{.sampler=texture_sampler,.imageView=texture_view,.imageLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet image_write{.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=descriptor_set,.dstBinding=1,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.pImageInfo=&image_info};
+    vkUpdateDescriptorSets(context.device, 1, &descriptor_write, 0, nullptr);
+    vkUpdateDescriptorSets(context.device, 1, &image_write, 0, nullptr);
 
 	std::vector<uint32_t> vertex_code;
 	std::vector<uint32_t> fragment_code;
@@ -415,12 +499,13 @@ bool initialize() {
 		  .offset = offsetof(Vertex, position) },
 		{ .location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,
 		  .offset = offsetof(Vertex, normal) },
+        { .location = 2, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = offsetof(Vertex, uv) },
 	};
 	const VkPipelineVertexInputStateCreateInfo vertex_input = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
 		.vertexBindingDescriptionCount = 1,
 		.pVertexBindingDescriptions = &vertex_binding,
-		.vertexAttributeDescriptionCount = 2,
+		.vertexAttributeDescriptionCount = 3,
 		.pVertexAttributeDescriptions = vertex_attributes,
 	};
 	const VkPipelineInputAssemblyStateCreateInfo input_assembly = {
@@ -495,6 +580,9 @@ void shutdown() {
 	vkDestroyPipelineLayout(context.device, pipeline_layout, nullptr);
 	vkDestroyDescriptorPool(context.device, descriptor_pool, nullptr);
 	vkDestroyDescriptorSetLayout(context.device, descriptor_set_layout, nullptr);
+	vkDestroySampler(context.device, texture_sampler, nullptr);
+	vkDestroyImageView(context.device, texture_view, nullptr);
+	if (texture_image) vmaDestroyImage(context.allocator, texture_image, texture_allocation);
 	destroyBuffer(uniform_buffer);
 	destroyBuffer(index_buffer);
 	destroyBuffer(vertex_buffer);
@@ -518,16 +606,17 @@ void update(double time, GLFWwindow* window) {
 	}
 	if (ImGui::CollapsingHeader("Blinn-Phong material", ImGuiTreeNodeFlags_DefaultOpen)) {
 		ImGui::ColorEdit3("Ambient", &settings.ambientR);
-		ImGui::ColorEdit3("Diffuse / albedo", &settings.diffuseR);
+		ImGui::Text("Albedo: texture");
 		ImGui::ColorEdit3("Specular", &settings.specularR);
 		ImGui::SliderFloat("Shininess", &settings.shininess, 1.0f, 128.0f);
 	}
 	ImGui::End();
-	updateUniformBuffer(time);
+	current_frame_time = time;
 }
 
 void render(const graphics::internal::FrameData& fd) {
 	auto& context = graphics::internal::context;
+	updateUniformBuffer(current_frame_time);
 
 	vkResetCommandBuffer(fd.command_buffer, 0);
 
@@ -563,11 +652,12 @@ void render(const graphics::internal::FrameData& fd) {
 	};
 	const VkRect2D scissor = { .offset = { 0, 0 }, .extent = context.swapchain_extent };
 	const VkDeviceSize offset = 0;
+	const uint32_t dynamic_offset = 0;
 	vkCmdSetViewport(fd.command_buffer, 0, 1, &viewport);
 	vkCmdSetScissor(fd.command_buffer, 0, 1, &scissor);
 	vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 	vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-	                       0, 1, &descriptor_set, 0, nullptr);
+	                       0, 1, &descriptor_set, 1, &dynamic_offset);
 	vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &vertex_buffer.buffer, &offset);
 	vkCmdBindIndexBuffer(fd.command_buffer, index_buffer.buffer, 0, VK_INDEX_TYPE_UINT16);
 	vkCmdDrawIndexed(fd.command_buffer, index_count, 1, 0, 0, 0);
